@@ -1,23 +1,73 @@
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain } from 'electron'
 import { callOpenAICompatibleChat } from './llm'
 import { parseTranscriptJsonl } from './parseTranscript'
+import { resolveAgentDisplayNames } from './composerNames'
+import { fetchOpenRouterModels } from './openrouter'
 import { discoverTranscripts } from './scan'
+import { exportRequirementsToDownloads } from './exportRequirements'
+import type { AgentRequirementsExportPayload } from '../src/types'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+const IMAGE_EXT_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+}
+
+const MAX_IMAGE_BYTES = 18 * 1024 * 1024
+
+function isPathUnderDir(filePath: string, dir: string): boolean {
+  const f = path.resolve(filePath)
+  const d = path.resolve(dir)
+  if (f === d) return true
+  const sep = path.sep
+  return f.startsWith(d.endsWith(sep) ? d : d + sep)
+}
+
+async function readImageDataUrlIfAllowed(absPath: string): Promise<string | null> {
+  if (typeof absPath !== 'string' || !absPath.trim()) return null
+  const resolved = path.resolve(absPath.trim())
+  const underCursor = isPathUnderDir(resolved, path.join(app.getPath('home'), '.cursor'))
+  if (!underCursor) return null
+  const st = await stat(resolved).catch(() => null)
+  if (!st?.isFile() || st.size > MAX_IMAGE_BYTES) return null
+  const ext = path.extname(resolved).toLowerCase()
+  const mime = IMAGE_EXT_MIME[ext]
+  if (!mime) return null
+  const buf = await readFile(resolved)
+  return `data:${mime};base64,${buf.toString('base64')}`
+}
+
+let mainWindow: BrowserWindow | null = null
+
 function createWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.focus()
+    return
+  }
+
   const win = new BrowserWindow({
     title: 'Cursor 对话记录检视',
     width: 1320,
     height: 860,
+    backgroundColor: '#f4f6f9',
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
       contextIsolation: true,
       nodeIntegration: false,
     },
+  })
+
+  mainWindow = win
+  win.on('closed', () => {
+    mainWindow = null
   })
 
   if (process.env.VITE_DEV_SERVER_URL) {
@@ -27,7 +77,23 @@ function createWindow() {
   }
 }
 
-app.whenReady().then(() => {
+const IPC_CHANNELS = [
+  'defaultProjectsRoot',
+  'discover',
+  'readTranscript',
+  'readImageDataUrl',
+  'resolveAgentDisplayNames',
+  'pickProjectsRoot',
+  'llm',
+  'fetchOpenRouterModels',
+  'exportRequirementsToDownloads',
+] as const
+
+function registerIpcHandlers(): void {
+  for (const ch of IPC_CHANNELS) {
+    ipcMain.removeHandler(ch)
+  }
+
   ipcMain.handle('defaultProjectsRoot', async () => {
     return path.join(app.getPath('home'), '.cursor', 'projects')
   })
@@ -43,6 +109,19 @@ app.whenReady().then(() => {
     return parseTranscriptJsonl(raw)
   })
 
+  ipcMain.handle('readImageDataUrl', async (_e, imagePath: string) => {
+    return readImageDataUrlIfAllowed(imagePath)
+  })
+
+  ipcMain.handle('resolveAgentDisplayNames', async (_e, payload: unknown) => {
+    const p = payload as { transcriptPaths?: unknown; llm?: unknown }
+    const paths = Array.isArray(p.transcriptPaths)
+      ? p.transcriptPaths.filter((x): x is string => typeof x === 'string' && !!x.trim())
+      : []
+    const llm = p.llm as import('../src/types').LlmSettings | undefined
+    return resolveAgentDisplayNames(paths, llm)
+  })
+
   ipcMain.handle('pickProjectsRoot', async () => {
     const r = await dialog.showOpenDialog({
       properties: ['openDirectory'],
@@ -53,14 +132,47 @@ app.whenReady().then(() => {
   })
 
   ipcMain.handle('llm', async (_e, req: unknown) => {
-    return callOpenAICompatibleChat(req as import('../src/types').LlmRequest)
+    return callOpenAICompatibleChat(req)
   })
 
-  createWindow()
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+  ipcMain.handle('fetchOpenRouterModels', async () => {
+    return fetchOpenRouterModels()
   })
-})
+
+  ipcMain.handle('exportRequirementsToDownloads', async (_e, payload: unknown) => {
+    const p = payload as { projectId?: unknown; agents?: unknown }
+    if (typeof p.projectId !== 'string' || !p.projectId.trim()) {
+      throw new Error('exportRequirementsToDownloads：缺少 projectId')
+    }
+    if (!Array.isArray(p.agents)) {
+      throw new Error('exportRequirementsToDownloads：缺少 agents 数组')
+    }
+    return exportRequirementsToDownloads(p.projectId.trim(), p.agents as AgentRequirementsExportPayload[])
+  })
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+
+if (!gotSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    const w = BrowserWindow.getAllWindows()[0]
+    if (w) {
+      if (w.isMinimized()) w.restore()
+      w.focus()
+    }
+  })
+
+  app.whenReady().then(() => {
+    registerIpcHandlers()
+    createWindow()
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    })
+  })
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()

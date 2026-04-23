@@ -1,11 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { LlmSettings, ParsedMessage, TranscriptRef, ViewMode } from './types'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { AgentRequirementsExportPayload, LlmSettings, ParsedMessage, TranscriptRef } from './types'
 import { extractRepeatedUserPhrases } from './lib/repeat'
+import { humanizeProjectSlug } from './lib/projectDisplay'
+import { groupIntoTurns, turnAiExpandedKey, type ConversationTurn } from './lib/turns'
 import {
+  agentFullRequirementsPrompt,
   projectFullRequirementsPrompt,
   projectMdcRulesPrompt,
   summarizeSelectedUserRequirementsPrompt,
 } from './prompts'
+import { OPENROUTER_API_BASE } from './constants/openrouter'
+import { LlmConfigModal } from './components/LlmConfigModal'
+import { UserEmbeddedImages } from './components/UserEmbeddedImages'
+import { buildAgentLlmUserCorpus, buildAgentUserMarkdownExport } from './lib/buildAgentUserExport'
+import { formatUserExportText } from './lib/userExport'
 
 const LS_KEY = 'cursor-inspector.llm'
 
@@ -14,19 +22,19 @@ function loadLlm(): LlmSettings {
     const raw = localStorage.getItem(LS_KEY)
     if (!raw) {
       return {
-        baseUrl: 'https://api.openai.com/v1',
+        baseUrl: OPENROUTER_API_BASE,
         apiKey: '',
-        model: 'gpt-4o-mini',
+        model: 'openai/gpt-4o-mini',
       }
     }
     const v = JSON.parse(raw) as Partial<LlmSettings>
     return {
-      baseUrl: typeof v.baseUrl === 'string' && v.baseUrl ? v.baseUrl : 'https://api.openai.com/v1',
+      baseUrl: typeof v.baseUrl === 'string' && v.baseUrl ? v.baseUrl : OPENROUTER_API_BASE,
       apiKey: typeof v.apiKey === 'string' ? v.apiKey : '',
-      model: typeof v.model === 'string' && v.model ? v.model : 'gpt-4o-mini',
+      model: typeof v.model === 'string' && v.model ? v.model : 'openai/gpt-4o-mini',
     }
   } catch {
-    return { baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-4o-mini' }
+    return { baseUrl: OPENROUTER_API_BASE, apiKey: '', model: 'openai/gpt-4o-mini' }
   }
 }
 
@@ -47,64 +55,136 @@ function groupByProject(refs: TranscriptRef[]): Map<string, TranscriptRef[]> {
   return m
 }
 
-function visibleMessages(mode: ViewMode, msgs: ParsedMessage[]): ParsedMessage[] {
-  if (mode === 'all') return msgs
-  return msgs.filter((m) => (mode === 'user' ? m.role === 'user' : m.role === 'assistant'))
+function shortAgentId(agentId: string): string {
+  if (agentId.length <= 16) return agentId
+  return `${agentId.slice(0, 6)}…${agentId.slice(-4)}`
 }
 
 export function App() {
-  const [projectsRoot, setProjectsRoot] = useState('')
   const [refs, setRefs] = useState<TranscriptRef[]>([])
   const [busy, setBusy] = useState<'scan' | 'load' | 'llm' | null>(null)
   const [err, setErr] = useState<string | null>(null)
+  /** 「复制已选用户发言」成功后的短暂提示 */
+  const [copyUserHint, setCopyUserHint] = useState<string | null>(null)
+  const copyUserHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const [active, setActive] = useState<{ ref: TranscriptRef } | null>(null)
   const [messages, setMessages] = useState<ParsedMessage[]>([])
-  const [viewMode, setViewMode] = useState<ViewMode>('user')
   const [selectedUserIdx, setSelectedUserIdx] = useState<Set<number>>(() => new Set())
 
   const [llm, setLlm] = useState<LlmSettings>(() => loadLlm())
   const [out, setOut] = useState('')
+  const [llmModalOpen, setLlmModalOpen] = useState(false)
+
+  const [expandedProjectIds, setExpandedProjectIds] = useState<Set<string>>(() => new Set())
+  const [agentTitleByPath, setAgentTitleByPath] = useState<Record<string, string>>({})
+
+  /** 每条用户发言下 AI 区块是否展开；另有 expandAllAi 总开关 */
+  const [expandedAiKeys, setExpandedAiKeys] = useState<Set<string>>(() => new Set())
+  const [expandAllAi, setExpandAllAi] = useState(false)
+
+  const turns = useMemo(() => groupIntoTurns(messages), [messages])
 
   useEffect(() => {
     saveLlm(llm)
   }, [llm])
 
   useEffect(() => {
+    return () => {
+      if (copyUserHintTimerRef.current) clearTimeout(copyUserHintTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
     void (async () => {
+      setErr(null)
+      setBusy('scan')
       try {
-        const p = await window.api.defaultProjectsRoot()
-        setProjectsRoot(p)
-      } catch {
-        // ignore
+        const root = await window.api.defaultProjectsRoot()
+        const next = await window.api.discover(root)
+        if (cancelled) return
+        setRefs(next)
+        setActive(null)
+        setMessages([])
+        setSelectedUserIdx(new Set())
+        setExpandedProjectIds(new Set())
+        setAgentTitleByPath({})
+        setExpandedAiKeys(new Set())
+        setExpandAllAi(false)
+        setOut('')
+      } catch (e) {
+        if (!cancelled) setErr(e instanceof Error ? e.message : String(e))
+      } finally {
+        if (!cancelled) setBusy(null)
       }
     })()
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   const grouped = useMemo(() => groupByProject(refs), [refs])
 
-  const scan = useCallback(async () => {
-    setErr(null)
-    setBusy('scan')
-    try {
-      const next = await window.api.discover(projectsRoot)
-      setRefs(next)
-      setActive(null)
-      setMessages([])
-      setSelectedUserIdx(new Set())
-      setOut('')
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy(null)
+  const sortedProjectIds = useMemo(
+    () => [...grouped.keys()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' })),
+    [grouped],
+  )
+
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      const paths: string[] = []
+      for (const pid of expandedProjectIds) {
+        paths.push(...(grouped.get(pid) ?? []).map((r) => r.transcriptPath))
+      }
+      setAgentTitleByPath((prev) => {
+        const missing = paths.filter((p) => !prev[p])
+        if (!missing.length) return prev
+        void window.api
+          .resolveAgentDisplayNames({
+            transcriptPaths: missing,
+            llm: llm.apiKey.trim()
+              ? { baseUrl: llm.baseUrl, apiKey: llm.apiKey, model: llm.model }
+              : undefined,
+          })
+          .then((t) => {
+            if (!cancelled) setAgentTitleByPath((cur) => ({ ...cur, ...t }))
+          })
+        return prev
+      })
+    })()
+    return () => {
+      cancelled = true
     }
-  }, [projectsRoot])
+  }, [expandedProjectIds, grouped, llm.apiKey, llm.baseUrl, llm.model])
+
+  const toggleProjectExpanded = useCallback((projectId: string) => {
+    setExpandedProjectIds((prev) => {
+      const n = new Set(prev)
+      if (n.has(projectId)) n.delete(projectId)
+      else n.add(projectId)
+      return n
+    })
+  }, [])
 
   const openTranscript = useCallback(async (ref: TranscriptRef) => {
     setErr(null)
+    if (copyUserHintTimerRef.current) {
+      clearTimeout(copyUserHintTimerRef.current)
+      copyUserHintTimerRef.current = null
+    }
+    setCopyUserHint(null)
     setBusy('load')
     setActive({ ref })
+    setExpandedProjectIds((prev) => {
+      const n = new Set(prev)
+      n.add(ref.projectId)
+      return n
+    })
     setSelectedUserIdx(new Set())
+    setExpandedAiKeys(new Set())
+    setExpandAllAi(false)
     setOut('')
     try {
       const msgs = await window.api.readTranscript(ref.transcriptPath)
@@ -126,22 +206,39 @@ export function App() {
     })
   }, [])
 
-  const selectAllVisibleUser = useCallback(() => {
-    const vis = visibleMessages(viewMode, messages)
+  const selectAllUsersInTurns = useCallback(() => {
     const n = new Set<number>()
-    for (const m of vis) {
-      if (m.role === 'user') n.add(m.index)
+    for (const t of turns) {
+      if (t.kind === 'pair') n.add(t.user.index)
     }
     setSelectedUserIdx(n)
-  }, [messages, viewMode])
+  }, [turns])
 
   const clearSelection = useCallback(() => setSelectedUserIdx(new Set()), [])
+
+  const isAiExpanded = useCallback(
+    (turn: ConversationTurn) => {
+      if (expandAllAi) return true
+      return expandedAiKeys.has(turnAiExpandedKey(turn))
+    },
+    [expandAllAi, expandedAiKeys],
+  )
+
+  const toggleAiExpanded = useCallback((turn: ConversationTurn) => {
+    const key = turnAiExpandedKey(turn)
+    setExpandedAiKeys((prev) => {
+      const n = new Set(prev)
+      if (n.has(key)) n.delete(key)
+      else n.add(key)
+      return n
+    })
+  }, [])
 
   const runLlm = useCallback(
     async (label: string, messagesForModel: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>) => {
       setErr(null)
       if (!llm.apiKey.trim()) {
-        setErr('请先在底部填写 API Key（仅用于本机调用 OpenAI 兼容接口，不会上传到你的对话记录服务器）。')
+        setErr('请先在「大模型配置」中填写 API Key，或使用「复制已选用户发言」粘贴到外部大模型。')
         return
       }
       setBusy('llm')
@@ -168,16 +265,50 @@ export function App() {
       .filter((m) => m.role === 'user' && selectedUserIdx.has(m.index))
       .sort((a, b) => a.index - b.index)
     if (!chosen.length) {
-      setErr('请先在当前 Agent 记录中勾选至少一条“用户”消息。')
+      setErr('请勾选至少一条用户发言。')
       return
     }
-    const block = chosen.map((m, i) => `### 片段 ${i + 1}（#${m.index}）\n${m.displayText}`).join('\n\n')
+    if (!llm.apiKey.trim()) {
+      setErr('未配置 API Key：请打开「大模型配置」，或使用「复制已选用户发言」粘贴到外部大模型总结。')
+      return
+    }
+    const block = chosen
+      .map((m, i) => `### 片段 ${i + 1}（#${m.index}）\n${formatUserExportText(m)}`)
+      .join('\n\n')
     const { system, user } = summarizeSelectedUserRequirementsPrompt(block)
     await runLlm('总结选中需求', [
       { role: 'system', content: system },
       { role: 'user', content: user },
     ])
-  }, [messages, runLlm, selectedUserIdx])
+  }, [messages, runLlm, selectedUserIdx, llm.apiKey])
+
+  const copySelectedUserTexts = useCallback(async () => {
+    const chosen = messages
+      .filter((m) => m.role === 'user' && selectedUserIdx.has(m.index))
+      .sort((a, b) => a.index - b.index)
+    if (!chosen.length) {
+      setErr('没有已选中的用户发言可复制。')
+      return
+    }
+    const sep = '\n\n---\n\n'
+    const header = active
+      ? `# 来源项目: ${humanizeProjectSlug(active.ref.projectId)}\n# Agent ID: ${active.ref.agentId}\n\n`
+      : ''
+    const text = header + chosen.map((m) => formatUserExportText(m).trim()).join(sep)
+    try {
+      await navigator.clipboard.writeText(text)
+      setErr(null)
+      if (copyUserHintTimerRef.current) clearTimeout(copyUserHintTimerRef.current)
+      setCopyUserHint(`已复制 ${chosen.length} 条到剪贴板`)
+      copyUserHintTimerRef.current = setTimeout(() => {
+        setCopyUserHint(null)
+        copyUserHintTimerRef.current = null
+      }, 2800)
+    } catch {
+      setCopyUserHint(null)
+      setErr('复制失败：请检查系统剪贴板权限。')
+    }
+  }, [messages, selectedUserIdx, active])
 
   const buildProjectCorpus = useCallback(
     async (projectId: string) => {
@@ -189,10 +320,11 @@ export function App() {
         const msgs = await window.api.readTranscript(r.transcriptPath)
         for (const m of msgs) {
           if (m.role !== 'user') continue
-          const text = m.displayText.trim()
+          const text = formatUserExportText(m).trim()
           if (!text) continue
           seq += 1
-          userTexts.push(text)
+          const plain = m.displayText.trim()
+          if (plain) userTexts.push(plain)
           chunks.push(`### [${projectId} / ${r.agentId}] 用户 #${seq}（文件内序号 ${m.index}）\n${text}`)
         }
       }
@@ -205,7 +337,7 @@ export function App() {
     async (projectId: string) => {
       setErr(null)
       if (!llm.apiKey.trim()) {
-        setErr('请先在底部填写 API Key。')
+        setErr('请先在「大模型配置」中填写 API Key。')
         return
       }
       setBusy('llm')
@@ -238,7 +370,7 @@ export function App() {
     async (projectId: string) => {
       setErr(null)
       if (!llm.apiKey.trim()) {
-        setErr('请先在底部填写 API Key。')
+        setErr('请先在「大模型配置」中填写 API Key。')
         return
       }
       setBusy('llm')
@@ -266,10 +398,85 @@ export function App() {
     [buildProjectCorpus, llm],
   )
 
-  const pickRoot = useCallback(async () => {
-    const p = await window.api.pickProjectsRoot()
-    if (p) setProjectsRoot(p)
-  }, [])
+  const summarizeAllAgentsToDownloads = useCallback(
+    async (projectId: string) => {
+      setErr(null)
+      setBusy('llm')
+      const useAi = !!llm.apiKey.trim()
+      const items = (grouped.get(projectId) ?? [])
+        .slice()
+        .sort((a, b) => a.mtimeMs - b.mtimeMs || a.agentId.localeCompare(b.agentId))
+      const payloads: AgentRequirementsExportPayload[] = []
+
+      try {
+        let i = 0
+        for (const r of items) {
+          i += 1
+          setOut(`（导出中 ${i}/${items.length}：${shortAgentId(r.agentId)}）`)
+          const msgs = await window.api.readTranscript(r.transcriptPath)
+          const corpus = buildAgentLlmUserCorpus(msgs)
+          const { markdown, images } = buildAgentUserMarkdownExport(msgs)
+
+          if (!corpus.trim() && !images.length) continue
+
+          let summaryMarkdown: string | null = null
+          if (useAi && corpus.trim()) {
+            try {
+              const { system, user } = agentFullRequirementsPrompt(r.agentId, corpus)
+              const text = await window.api.llm({
+                settings: llm,
+                messages: [
+                  { role: 'system', content: system },
+                  { role: 'user', content: user },
+                ],
+                temperature: 0.2,
+              })
+              const t = text.trim()
+              summaryMarkdown = t.length ? t : null
+            } catch {
+              summaryMarkdown = null
+            }
+          }
+
+          payloads.push({
+            agentId: r.agentId,
+            summaryMarkdown: useAi ? summaryMarkdown : null,
+            userCorpusMarkdown: markdown,
+            images,
+          })
+        }
+
+        if (!payloads.length) {
+          setErr('该项目下没有可导出的用户消息。')
+          setOut('')
+          return
+        }
+
+        const { rootPath, downloadsRoot } = await window.api.exportRequirementsToDownloads({
+          projectId,
+          agents: payloads,
+        })
+        setErr(null)
+        setOut(
+          [
+            '导出完成。请在资源管理器的「下载」中查找以「Cursor需求总结-」开头的文件夹（根目录内应有「导出说明.txt」）。',
+            '',
+            '系统返回的「下载」根目录（若使用 OneDrive 等，可能不在 C 盘 Users 下的默认 Downloads）：',
+            downloadsRoot,
+            '',
+            '本次导出完整路径（可复制整行到资源管理器地址栏）：',
+            rootPath,
+          ].join('\n'),
+        )
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : String(e))
+        setOut('')
+      } finally {
+        setBusy(null)
+      }
+    },
+    [grouped, llm],
+  )
 
   const copyOut = useCallback(async () => {
     try {
@@ -279,127 +486,219 @@ export function App() {
     }
   }, [out])
 
+  const hasApiKey = !!llm.apiKey.trim()
+  const selectedCount = useMemo(
+    () => messages.filter((m) => m.role === 'user' && selectedUserIdx.has(m.index)).length,
+    [messages, selectedUserIdx],
+  )
+
   return (
     <div className="layout">
       <aside className="sidebar">
-        <div className="sidebar-header">
-          <div className="path-row">
-            <input
-              value={projectsRoot}
-              onChange={(e) => setProjectsRoot(e.target.value)}
-              placeholder="Cursor projects 根目录，例如 C:\Users\你\.cursor\projects"
-            />
-          </div>
-          <div className="path-row">
-            <button type="button" className="primary" onClick={() => void scan()} disabled={busy !== null}>
-              {busy === 'scan' ? '扫描中…' : '扫描对话'}
-            </button>
-            <button type="button" onClick={() => void pickRoot()} disabled={busy !== null}>
-              选择目录…
-            </button>
-            <button
-              type="button"
-              onClick={() => void window.api.defaultProjectsRoot().then(setProjectsRoot)}
-              disabled={busy !== null}
-            >
-              填入默认路径
-            </button>
-          </div>
-          <div className="hint">说明：本工具读取本机 `agent-transcripts` 下的 `.jsonl` 文件；不会访问网络获取对话（除你主动触发的 AI 总结）。</div>
-        </div>
-
         <div className="tree">
           {refs.length === 0 ? (
-            <div className="hint" style={{ padding: 10 }}>
-              未发现记录：请确认目录指向 `...\.cursor\projects`，且各项目下存在 `agent-transcripts`。
+            <div className="tree-empty">
+              {busy === 'scan'
+                ? '正在扫描本机 Cursor 对话记录…'
+                : '未发现记录：请确认本机已使用 Cursor 产生对话，且各项目目录下存在 agent-transcripts。'}
             </div>
           ) : (
-            [...grouped.entries()].map(([projectId, items]) => (
-              <div key={projectId} className="project">
-                <div className="project-title">项目：{projectId}</div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', padding: '0 8px 8px' }}>
-                  <button type="button" onClick={() => void genMdc(projectId)} disabled={busy !== null}>
-                    生成共性规则（.mdc）
-                  </button>
-                  <button type="button" onClick={() => void genSpec(projectId)} disabled={busy !== null}>
-                    生成详细需求文档
-                  </button>
-                </div>
-                {items.map((r) => (
+            sortedProjectIds.map((projectId) => {
+              const items = grouped.get(projectId) ?? []
+              const open = expandedProjectIds.has(projectId)
+              const projectLabel = humanizeProjectSlug(projectId)
+              return (
+                <div key={projectId} className="project-block">
                   <button
-                    key={r.transcriptPath}
                     type="button"
-                    className={`agent-btn ${active?.ref.transcriptPath === r.transcriptPath ? 'active' : ''}`}
-                    onClick={() => void openTranscript(r)}
-                    title={r.transcriptPath}
+                    className={`project-row ${open ? 'open' : ''}`}
+                    onClick={() => toggleProjectExpanded(projectId)}
+                    aria-expanded={open}
+                    title={projectId}
                   >
-                    Agent：{r.agentId}
+                    <span className="chevron" aria-hidden>
+                      {open ? '▼' : '▶'}
+                    </span>
+                    <span className="project-name">{projectLabel}</span>
+                    <span className="project-meta">{items.length} 个</span>
                   </button>
-                ))}
-              </div>
-            ))
+                  {open ? (
+                    <div className="project-body">
+                      <div className="project-actions">
+                        <button type="button" onClick={() => void genMdc(projectId)} disabled={busy !== null}>
+                          项目：生成 .mdc 规则
+                        </button>
+                        <button type="button" onClick={() => void genSpec(projectId)} disabled={busy !== null}>
+                          项目：详细需求文档
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void summarizeAllAgentsToDownloads(projectId)}
+                          disabled={busy !== null}
+                          title={
+                            hasApiKey
+                              ? '每个 Agent 调用 AI 生成需求总结；失败则写入用户原话与图片'
+                              : '未配置大模型 Key：将导出各 Agent 用户原话与粘贴图片到「下载」'
+                          }
+                        >
+                          总结所有需求 → 下载
+                        </button>
+                      </div>
+                      <ul className="agent-list">
+                        {items.map((r) => {
+                          const title = agentTitleByPath[r.transcriptPath]?.trim()
+                          const primary = title || `会话 · ${shortAgentId(r.agentId)}`
+                          return (
+                            <li key={r.transcriptPath} className="agent-item">
+                              <button
+                                type="button"
+                                className={`agent-btn ${active?.ref.transcriptPath === r.transcriptPath ? 'active' : ''}`}
+                                onClick={() => void openTranscript(r)}
+                                title={`${r.agentId}\n${r.transcriptPath}`}
+                              >
+                                <div className="agent-title-line">{primary}</div>
+                                <div className="agent-id-line">{shortAgentId(r.agentId)}</div>
+                              </button>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    </div>
+                  ) : null}
+                </div>
+              )
+            })
           )}
         </div>
       </aside>
 
       <section className="main">
         <div className="toolbar">
-          <div className="segmented">
-            <button type="button" className={viewMode === 'user' ? 'active' : ''} onClick={() => setViewMode('user')}>
-              只看用户
-            </button>
-            <button
-              type="button"
-              className={viewMode === 'assistant' ? 'active' : ''}
-              onClick={() => setViewMode('assistant')}
-            >
-              只看 AI
-            </button>
-            <button type="button" className={viewMode === 'all' ? 'active' : ''} onClick={() => setViewMode('all')}>
-              全部
-            </button>
-          </div>
-
-          <button type="button" onClick={selectAllVisibleUser} disabled={!messages.length || busy !== null}>
-            全选可见用户
+          <button type="button" onClick={() => setExpandAllAi((v) => !v)} disabled={!turns.length || busy !== null}>
+            {expandAllAi ? '收起全部 AI' : '展开全部 AI'}
+          </button>
+          <button type="button" onClick={selectAllUsersInTurns} disabled={!turns.length || busy !== null}>
+            全选用户
           </button>
           <button type="button" onClick={clearSelection} disabled={!messages.length || busy !== null}>
-            清空选择
+            清空勾选
           </button>
-          <button type="button" className="primary" onClick={() => void summarizeSelection()} disabled={busy !== null}>
-            总结选中需求（当前 Agent）
+          <button
+            type="button"
+            onClick={() => void copySelectedUserTexts()}
+            disabled={!selectedCount || busy !== null}
+          >
+            复制已选用户发言{selectedCount ? `（${selectedCount}）` : ''}
+          </button>
+          {copyUserHint ? (
+            <span className="hint toolbar-copy-ok" role="status" aria-live="polite">
+              {copyUserHint}
+            </span>
+          ) : null}
+          <button
+            type="button"
+            className="primary"
+            onClick={() => void summarizeSelection()}
+            disabled={busy !== null || !selectedCount || !hasApiKey}
+            title={!hasApiKey ? '请先点击「大模型配置」填写 API Key' : undefined}
+          >
+            AI 总结已选需求
+          </button>
+          <button type="button" onClick={() => setLlmModalOpen(true)}>
+            大模型配置{hasApiKey ? '（已填 Key）' : ''}
           </button>
 
           {active ? (
-            <span className="hint" style={{ paddingLeft: 6 }}>
-              当前：{active.ref.projectId} / {active.ref.agentId}
+            <span className="hint toolbar-hint">
+              当前：<span className="mono-inline">{active.ref.agentId}</span>
             </span>
           ) : (
-            <span className="hint" style={{ paddingLeft: 6 }}>
-              请选择左侧某个 Agent
-            </span>
+            <span className="hint toolbar-hint">展开左侧项目并选择一个 Agent</span>
           )}
         </div>
 
         <div className="messages">
-          {busy === 'load' ? <div className="hint">加载中…</div> : null}
-          {!messages.length && busy !== 'load' ? <div className="hint">暂无消息</div> : null}
-          {visibleMessages(viewMode, messages).map((m) => {
-            const selectable = m.role === 'user'
-            const checked = selectable && selectedUserIdx.has(m.index)
-            return (
-              <div key={m.index} className={`msg ${m.role === 'assistant' ? 'assistant' : 'user'}`}>
-                <div className="msg-head">
-                  <span className="badge">{m.role === 'user' ? '用户' : m.role === 'assistant' ? 'AI' : '其他'}</span>
-                  <span className="hint"># {m.index}</span>
-                  {selectable ? (
-                    <label style={{ display: 'inline-flex', gap: 8, alignItems: 'center', color: 'var(--text)' }}>
-                      <input type="checkbox" checked={checked} onChange={() => toggleSelectUser(m.index)} />
-                      加入总结
-                    </label>
-                  ) : null}
+          {busy === 'load' ? <div className="hint pad-msg">加载中…</div> : null}
+          {!messages.length && busy !== 'load' ? (
+            <div className="hint pad-msg">
+              {active ? '该记录暂无解析到的消息。' : '请从左侧展开项目并选择一个 Agent。'}
+            </div>
+          ) : null}
+          {turns.map((turn) => {
+            if (turn.kind === 'orphan-assistant') {
+              const expanded = isAiExpanded(turn)
+              const n = turn.assistants.length
+              return (
+                <div key={turnAiExpandedKey(turn)} className="turn-wrap orphan">
+                  <div className="turn-orphan-head">
+                    <span className="badge badge-ai">AI</span>
+                    <span className="hint">对话开头（无前置用户） · {n} 条</span>
+                    {n > 0 ? (
+                      <button type="button" className="linkish" onClick={() => toggleAiExpanded(turn)}>
+                        {expanded ? '收起' : '展开'}
+                      </button>
+                    ) : null}
+                  </div>
+                  {expanded
+                    ? turn.assistants.map((m) => (
+                        <pre key={m.index} className="pre turn-ai-inner">
+                          {m.displayText || '（空）'}
+                        </pre>
+                      ))
+                    : null}
                 </div>
-                <pre className="pre">{m.displayText || '（空）'}</pre>
+              )
+            }
+
+            const { user, assistants } = turn
+            const expanded = isAiExpanded(turn)
+            const hasAi = assistants.length > 0
+            const checked = selectedUserIdx.has(user.index)
+
+            return (
+              <div key={user.index} className="turn-wrap">
+                <div className="turn-user">
+                  <div className="turn-user-head">
+                    <span className="badge badge-user">用户</span>
+                    <span className="hint"># {user.index}</span>
+                    <label className="pick-label">
+                      <input type="checkbox" checked={checked} onChange={() => toggleSelectUser(user.index)} />
+                      选中
+                    </label>
+                  </div>
+                  {user.userImagePaths?.length ? (
+                    <UserEmbeddedImages key={user.index} paths={user.userImagePaths} />
+                  ) : null}
+                  {user.displayText.trim() ? (
+                    <pre className="pre">{user.displayText}</pre>
+                  ) : user.userImagePaths?.length ? null : (
+                    <pre className="pre">（空）</pre>
+                  )}
+                </div>
+
+                {hasAi ? (
+                  <div className="turn-ai-toolbar">
+                    <button type="button" className="linkish" onClick={() => toggleAiExpanded(turn)}>
+                      {expanded ? '▼ 收起 AI 回复' : `▶ 查看 AI 回复（${assistants.length} 段）`}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="turn-ai-toolbar muted">（本条之后暂无 AI 回复）</div>
+                )}
+
+                {hasAi && expanded ? (
+                  <div className="turn-ai-block">
+                    {assistants.map((m) => (
+                      <div key={m.index} className="turn-ai-chunk">
+                        <div className="turn-ai-chunk-head">
+                          <span className="badge badge-ai">AI</span>
+                          <span className="hint"># {m.index}</span>
+                        </div>
+                        <pre className="pre">{m.displayText || '（空）'}</pre>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             )
           })}
@@ -408,28 +707,31 @@ export function App() {
         <div className="panel">
           <div className="panel-header">
             <strong>输出</strong>
-            <button type="button" onClick={() => void copyOut()} disabled={!out}>
-              复制
-            </button>
+            <div className="panel-header-actions">
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void summarizeSelection()}
+                disabled={busy !== null || !selectedCount || !hasApiKey}
+                title={!hasApiKey ? '请先打开「大模型配置」填写 API Key' : undefined}
+              >
+                总结已选
+              </button>
+              <button type="button" onClick={() => void copyOut()} disabled={!out}>
+                复制
+              </button>
+            </div>
           </div>
           {err ? <div className="error">{err}</div> : null}
-          <textarea className="outbox" value={out} readOnly placeholder="AI 输出会显示在这里…" />
+          <textarea className="outbox" value={out} readOnly placeholder="内置 AI 总结或项目级生成的结果会显示在这里…" />
         </div>
 
-        <div className="settings">
-          <label>
-            Base URL（OpenAI 兼容）
-            <input value={llm.baseUrl} onChange={(e) => setLlm((s) => ({ ...s, baseUrl: e.target.value }))} />
-          </label>
-          <label>
-            Model
-            <input value={llm.model} onChange={(e) => setLlm((s) => ({ ...s, model: e.target.value }))} />
-          </label>
-          <label style={{ gridColumn: '1 / -1' }}>
-            API Key（保存在本机 localStorage）
-            <input value={llm.apiKey} onChange={(e) => setLlm((s) => ({ ...s, apiKey: e.target.value }))} />
-          </label>
-        </div>
+        <LlmConfigModal
+          open={llmModalOpen}
+          onClose={() => setLlmModalOpen(false)}
+          llm={llm}
+          onSave={(next) => setLlm(next)}
+        />
       </section>
     </div>
   )
