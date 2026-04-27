@@ -1,6 +1,11 @@
 {
   "name": "cursor-conversation-inspector",
   "version": "1.0.0",
+  "description": "Local desktop app to browse, summarize, and export Cursor agent conversations, with optional LLM support.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chinagloud/CursorChat.git"
+  },
   "license": "MIT",
   "private": true,
   "type": "module",

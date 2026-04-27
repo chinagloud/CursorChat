@@ -61,8 +61,8 @@ Cursor 会在用户目录下保存 Agent 会话数据，其中包含 `agent-tran
 ## 快速开始（开发）
 
 ```bash
-git clone https://github.com/chinagloud/cursor-conversation-inspector.git
-cd cursor-conversation-inspector
+git clone https://github.com/chinagloud/CursorChat.git
+cd CursorChat
 npm install
 npm run dev
 ```
@@ -191,7 +191,7 @@ npm run dist:win
 ## 项目结构（简）
 
 ```
-cursor-conversation-inspector/
+CursorChat/
 ├── electron/          # 主进程：IPC、扫描、解析、OpenRouter、LLM HTTP、导出
 ├── src/               # React 界面、i18n、提示词、工具函数
 │   ├── i18n/          # 中/英文案
