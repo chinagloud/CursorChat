@@ -221,7 +221,7 @@ cursor-conversation-inspector/
 
 ## 许可证
 
-若对外发布或分发安装包，建议在仓库中补充一份 **LICENSE** 并写明条款；在添加之前请与项目所有者确认授权方式。
+本项目采用 [MIT 许可证](LICENSE)。
 
 ---
 

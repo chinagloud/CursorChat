@@ -1,6 +1,7 @@
 {
   "name": "cursor-conversation-inspector",
   "version": "1.0.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "main": "dist-electron/main.js",
