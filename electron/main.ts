@@ -2,6 +2,9 @@ import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain } from 'electron'
+import { resolveLocaleFromTag } from '../src/locale/resolve'
+import { coreMessages } from '../src/messages/electronCore'
+import type { AppLocale } from '../src/types'
 import { callOpenAICompatibleChat } from './llm'
 import { parseTranscriptJsonl } from './parseTranscript'
 import { resolveAgentDisplayNames } from './composerNames'
@@ -53,8 +56,9 @@ function createWindow() {
     return
   }
 
+  const t = coreMessages(resolveLocaleFromTag(app.getLocale()))
   const win = new BrowserWindow({
-    title: 'Cursor 对话记录检视',
+    title: t.appTitle,
     width: 1320,
     height: 860,
     backgroundColor: '#f4f6f9',
@@ -87,6 +91,7 @@ const IPC_CHANNELS = [
   'llm',
   'fetchOpenRouterModels',
   'exportRequirementsToDownloads',
+  'getSystemLocale',
 ] as const
 
 function registerIpcHandlers(): void {
@@ -114,18 +119,22 @@ function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('resolveAgentDisplayNames', async (_e, payload: unknown) => {
-    const p = payload as { transcriptPaths?: unknown; llm?: unknown }
+    const p = payload as { transcriptPaths?: unknown; llm?: unknown; locale?: unknown }
     const paths = Array.isArray(p.transcriptPaths)
       ? p.transcriptPaths.filter((x): x is string => typeof x === 'string' && !!x.trim())
       : []
     const llm = p.llm as import('../src/types').LlmSettings | undefined
-    return resolveAgentDisplayNames(paths, llm)
+    const loc: AppLocale = p.locale === 'zh' || p.locale === 'en' ? p.locale : resolveLocaleFromTag(app.getLocale())
+    return resolveAgentDisplayNames(paths, llm, loc)
   })
 
+  ipcMain.handle('getSystemLocale', () => app.getLocale())
+
   ipcMain.handle('pickProjectsRoot', async () => {
+    const dlgT = coreMessages(resolveLocaleFromTag(app.getLocale()))
     const r = await dialog.showOpenDialog({
       properties: ['openDirectory'],
-      title: '选择 Cursor projects 目录（通常为 .cursor/projects）',
+      title: dlgT.pickProjectsTitle,
     })
     if (r.canceled || !r.filePaths[0]) return null
     return r.filePaths[0]
@@ -140,14 +149,20 @@ function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('exportRequirementsToDownloads', async (_e, payload: unknown) => {
-    const p = payload as { projectId?: unknown; agents?: unknown }
+    const p = payload as { projectId?: unknown; agents?: unknown; locale?: unknown }
+    const loc: AppLocale = p.locale === 'zh' || p.locale === 'en' ? p.locale : resolveLocaleFromTag(app.getLocale())
+    const m = coreMessages(loc)
     if (typeof p.projectId !== 'string' || !p.projectId.trim()) {
-      throw new Error('exportRequirementsToDownloads：缺少 projectId')
+      throw new Error(m.exportMissingProject)
     }
     if (!Array.isArray(p.agents)) {
-      throw new Error('exportRequirementsToDownloads：缺少 agents 数组')
+      throw new Error(m.exportMissingAgents)
     }
-    return exportRequirementsToDownloads(p.projectId.trim(), p.agents as AgentRequirementsExportPayload[])
+    return exportRequirementsToDownloads(
+      p.projectId.trim(),
+      p.agents as AgentRequirementsExportPayload[],
+      loc,
+    )
   })
 }
 

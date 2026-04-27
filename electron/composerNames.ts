@@ -2,7 +2,8 @@ import { createRequire } from 'node:module'
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { Database, SqlJsStatic } from 'sql.js'
-import type { LlmSettings } from '../src/types'
+import type { AppLocale, LlmSettings } from '../src/types'
+import { coreMessages } from '../src/messages/electronCore'
 import { getCursorGlobalVscdbPath, getCursorWorkspaceStorageRoot } from './cursorPaths'
 import { callOpenAICompatibleChat } from './llm'
 import { readFirstNUserDisplayTexts } from './readEarlyUsers'
@@ -178,23 +179,31 @@ async function loadNamesFromWorkspaceDbs(): Promise<Map<string, string>> {
   return map
 }
 
-async function generateTitleFromEarlyUsers(users: string[], llm: LlmSettings): Promise<string | null> {
+async function generateTitleFromEarlyUsers(
+  users: string[],
+  llm: LlmSettings,
+  locale: AppLocale,
+): Promise<string | null> {
   if (!users.length) return null
-  const body = users.map((u, i) => `【${i + 1}】\n${u}`).join('\n\n---\n\n')
+  const m = coreMessages(locale)
+  const body = users
+    .map((u, i) => (locale === 'zh' ? `【${i + 1}】\n${u}` : `[${i + 1}]\n${u}`))
+    .join('\n\n---\n\n')
   const text = await callOpenAICompatibleChat({
     settings: llm,
     messages: [
       {
         role: 'system',
-        content:
-          '你是会话命名助手。根据用户在该 Agent 中最早的几条发言，生成一条简短标题。要求：只输出一行标题本身；8-26 个汉字或更短的等价英文；不要用引号、书名号；不要用句号、顿号结尾；不要包含「对话」「总结」「用户需求」「Agent」等空泛词；尽量具体可区分。',
+        content: m.sessionTitleLlm,
       },
       {
         role: 'user',
-        content: `以下为按时间顺序最早的三条用户发言（可能不足三条）：\n\n${body}`,
+        content: m.sessionUserPrefix(body),
       },
     ],
     temperature: 0.25,
+    maxTokens: 256,
+    uiLocale: locale,
   })
   return sanitizeTitle(text)
 }
@@ -211,7 +220,8 @@ function sanitizeTitle(s: string): string | null {
  */
 export async function resolveAgentDisplayNames(
   transcriptPaths: string[],
-  llm?: LlmSettings,
+  llm: LlmSettings | undefined,
+  locale: AppLocale = 'en',
 ): Promise<Record<string, string>> {
   const paths = [...new Set(transcriptPaths.filter((p) => typeof p === 'string' && p.trim()))]
   const out: Record<string, string> = {}
@@ -229,12 +239,13 @@ export async function resolveAgentDisplayNames(
   }
 
   const missing = paths.filter((p) => !out[p])
+  const m = coreMessages(locale)
   if (missing.length && llm?.apiKey?.trim()) {
     for (const tp of missing) {
       try {
         const users = await readFirstNUserDisplayTexts(tp, 3)
         if (users.length) {
-          const title = await generateTitleFromEarlyUsers(users, llm)
+          const title = await generateTitleFromEarlyUsers(users, llm, locale)
           if (title) out[tp] = title
         }
       } catch {
@@ -248,9 +259,9 @@ export async function resolveAgentDisplayNames(
     try {
       const first = await readFirstNUserDisplayTexts(tp, 1)
       if (first[0]) out[tp] = deriveReadableTitle(first[0])
-      else out[tp] = `会话 · ${composerIdFromTranscriptPath(tp).slice(0, 8)}…`
+      else out[tp] = m.sessionFallback(composerIdFromTranscriptPath(tp).slice(0, 8))
     } catch {
-      out[tp] = `会话 · ${composerIdFromTranscriptPath(tp).slice(0, 8)}…`
+      out[tp] = m.sessionFallback(composerIdFromTranscriptPath(tp).slice(0, 8))
     }
   }
 

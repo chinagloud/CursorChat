@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 
 type Props = {
   paths: string[]
 }
 
 export function UserEmbeddedImages({ paths }: Props) {
+  const { t } = useTranslation()
   const [byPath, setByPath] = useState<Record<string, string>>({})
   const [failed, setFailed] = useState<Set<string>>(() => new Set())
 
@@ -38,7 +40,7 @@ export function UserEmbeddedImages({ paths }: Props) {
         if (failed.has(p)) {
           return (
             <div key={p} className="user-image-fail hint" title={p}>
-              无法加载图片（路径不在本机 .cursor 下或格式/大小受限）
+              {t('images.loadFail')}
               <div className="mono-inline user-image-path">{p}</div>
             </div>
           )
@@ -46,7 +48,7 @@ export function UserEmbeddedImages({ paths }: Props) {
         if (!src) {
           return (
             <div key={p} className="user-image-loading hint">
-              加载图片中…
+              {t('images.loading')}
             </div>
           )
         }

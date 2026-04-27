@@ -16,8 +16,11 @@ export const api = {
     ipcRenderer.invoke('readTranscript', transcriptPath) as Promise<ParsedMessage[]>,
   readImageDataUrl: (imagePath: string) =>
     ipcRenderer.invoke('readImageDataUrl', imagePath) as Promise<string | null>,
-  resolveAgentDisplayNames: (payload: { transcriptPaths: string[]; llm?: import('../src/types').LlmSettings }) =>
-    ipcRenderer.invoke('resolveAgentDisplayNames', payload) as Promise<Record<string, string>>,
+  resolveAgentDisplayNames: (payload: {
+    transcriptPaths: string[]
+    llm?: import('../src/types').LlmSettings
+    locale?: import('../src/types').AppLocale
+  }) => ipcRenderer.invoke('resolveAgentDisplayNames', payload) as Promise<Record<string, string>>,
   pickProjectsRoot: () => ipcRenderer.invoke('pickProjectsRoot') as Promise<string | null>,
   llm: (req: LlmRequest) => ipcRenderer.invoke('llm', req) as Promise<string>,
   fetchOpenRouterModels: () =>
@@ -26,6 +29,7 @@ export const api = {
     >,
   exportRequirementsToDownloads: (payload: ExportRequirementsToDownloadsPayload) =>
     ipcRenderer.invoke('exportRequirementsToDownloads', payload) as Promise<ExportRequirementsToDownloadsResult>,
+  getSystemLocale: () => ipcRenderer.invoke('getSystemLocale') as Promise<string>,
 }
 
 contextBridge.exposeInMainWorld('api', api)

@@ -1,4 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import i18n from './i18n/config'
+import { resolveLocaleFromTag } from './locale/resolve'
+import type { AppLocale } from './types'
 import type { AgentRequirementsExportPayload, LlmSettings, ParsedMessage, TranscriptRef } from './types'
 import { extractRepeatedUserPhrases } from './lib/repeat'
 import { humanizeProjectSlug } from './lib/projectDisplay'
@@ -16,6 +20,32 @@ import { buildAgentLlmUserCorpus, buildAgentUserMarkdownExport } from './lib/bui
 import { formatUserExportText } from './lib/userExport'
 
 const LS_KEY = 'cursor-inspector.llm'
+
+/** 控制项目级汇总发往模型的字符量，避免与供应商默认的大 max_tokens 叠加后触顶（如 26 万窗口） */
+const MAX_PROJECT_CORPUS_CHARS = 380_000
+
+function corpusFromChunksWithinBudget(chunks: string[]): string {
+  if (!chunks.length) return ''
+  const sep = '\n\n'
+  let total = 0
+  const kept: string[] = []
+  for (let i = chunks.length - 1; i >= 0; i -= 1) {
+    const c = chunks[i]
+    const add = kept.length ? c.length + sep.length : c.length
+    if (total + add > MAX_PROJECT_CORPUS_CHARS) break
+    kept.push(c)
+    total += add
+  }
+  kept.reverse()
+  if (kept.length === chunks.length) return chunks.join(sep)
+  if (kept.length === 0) {
+    const last = chunks[chunks.length - 1]
+    const budget = Math.max(1, MAX_PROJECT_CORPUS_CHARS - 120)
+    const tail = last.length > budget ? last.slice(last.length - budget) : last
+    return `${i18n.t('corpus.tailOnly', { n: budget.toLocaleString() })}\n\n${tail}`
+  }
+  return `${i18n.t('corpus.budget', { n: MAX_PROJECT_CORPUS_CHARS.toLocaleString() })}\n\n${kept.join(sep)}`
+}
 
 function loadLlm(): LlmSettings {
   try {
@@ -61,6 +91,21 @@ function shortAgentId(agentId: string): string {
 }
 
 export function App() {
+  const { t, i18n: i18nApi } = useTranslation()
+  const appLocale: AppLocale = (i18nApi.resolvedLanguage ?? i18nApi.language)?.startsWith('zh') ? 'zh' : 'en'
+
+  useLayoutEffect(() => {
+    void window.api.getSystemLocale().then((tag) => {
+      const next = resolveLocaleFromTag(tag)
+      const cur = (i18nApi.resolvedLanguage ?? i18nApi.language)?.startsWith('zh') ? 'zh' : 'en'
+      if (next !== cur) void i18nApi.changeLanguage(next)
+    })
+  }, [i18nApi])
+
+  useEffect(() => {
+    document.title = t('app.documentTitle')
+  }, [t, i18nApi.language])
+
   const [refs, setRefs] = useState<TranscriptRef[]>([])
   const [busy, setBusy] = useState<'scan' | 'load' | 'llm' | null>(null)
   const [err, setErr] = useState<string | null>(null)
@@ -147,6 +192,7 @@ export function App() {
             llm: llm.apiKey.trim()
               ? { baseUrl: llm.baseUrl, apiKey: llm.apiKey, model: llm.model }
               : undefined,
+            locale: appLocale,
           })
           .then((t) => {
             if (!cancelled) setAgentTitleByPath((cur) => ({ ...cur, ...t }))
@@ -157,7 +203,7 @@ export function App() {
     return () => {
       cancelled = true
     }
-  }, [expandedProjectIds, grouped, llm.apiKey, llm.baseUrl, llm.model])
+  }, [expandedProjectIds, grouped, llm.apiKey, llm.baseUrl, llm.model, appLocale])
 
   const toggleProjectExpanded = useCallback((projectId: string) => {
     setExpandedProjectIds((prev) => {
@@ -238,16 +284,17 @@ export function App() {
     async (label: string, messagesForModel: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>) => {
       setErr(null)
       if (!llm.apiKey.trim()) {
-        setErr('请先在「大模型配置」中填写 API Key，或使用「复制已选用户发言」粘贴到外部大模型。')
+        setErr(t('app.errFillApiKeyOrCopy'))
         return
       }
       setBusy('llm')
-      setOut(`（${label}生成中…）`)
+      setOut(t('run.generating', { label }))
       try {
         const text = await window.api.llm({
           settings: llm,
           messages: messagesForModel,
           temperature: 0.2,
+          uiLocale: appLocale,
         })
         setOut(text)
       } catch (e) {
@@ -257,7 +304,7 @@ export function App() {
         setBusy(null)
       }
     },
-    [llm],
+    [llm, t, appLocale],
   )
 
   const summarizeSelection = useCallback(async () => {
@@ -265,50 +312,50 @@ export function App() {
       .filter((m) => m.role === 'user' && selectedUserIdx.has(m.index))
       .sort((a, b) => a.index - b.index)
     if (!chosen.length) {
-      setErr('请勾选至少一条用户发言。')
+      setErr(t('app.errSelectUser'))
       return
     }
     if (!llm.apiKey.trim()) {
-      setErr('未配置 API Key：请打开「大模型配置」，或使用「复制已选用户发言」粘贴到外部大模型总结。')
+      setErr(t('app.errNoApiKeyCopy'))
       return
     }
     const block = chosen
-      .map((m, i) => `### 片段 ${i + 1}（#${m.index}）\n${formatUserExportText(m)}`)
+      .map((m, i) => `${t('app.summarizeChunkHead', { i: i + 1, index: m.index })}\n${formatUserExportText(m)}`)
       .join('\n\n')
-    const { system, user } = summarizeSelectedUserRequirementsPrompt(block)
-    await runLlm('总结选中需求', [
+    const { system, user } = summarizeSelectedUserRequirementsPrompt(block, appLocale)
+    await runLlm(t('run.labelSummarize'), [
       { role: 'system', content: system },
       { role: 'user', content: user },
     ])
-  }, [messages, runLlm, selectedUserIdx, llm.apiKey])
+  }, [messages, runLlm, selectedUserIdx, llm.apiKey, t, appLocale])
 
   const copySelectedUserTexts = useCallback(async () => {
     const chosen = messages
       .filter((m) => m.role === 'user' && selectedUserIdx.has(m.index))
       .sort((a, b) => a.index - b.index)
     if (!chosen.length) {
-      setErr('没有已选中的用户发言可复制。')
+      setErr(t('app.errNothingToCopy'))
       return
     }
     const sep = '\n\n---\n\n'
     const header = active
-      ? `# 来源项目: ${humanizeProjectSlug(active.ref.projectId)}\n# Agent ID: ${active.ref.agentId}\n\n`
+      ? `${t('userExport.sourceProject', { name: humanizeProjectSlug(active.ref.projectId) })}\n${t('userExport.agentId', { id: active.ref.agentId })}\n\n`
       : ''
     const text = header + chosen.map((m) => formatUserExportText(m).trim()).join(sep)
     try {
       await navigator.clipboard.writeText(text)
       setErr(null)
       if (copyUserHintTimerRef.current) clearTimeout(copyUserHintTimerRef.current)
-      setCopyUserHint(`已复制 ${chosen.length} 条到剪贴板`)
+      setCopyUserHint(t('app.copyOk', { count: chosen.length }))
       copyUserHintTimerRef.current = setTimeout(() => {
         setCopyUserHint(null)
         copyUserHintTimerRef.current = null
       }, 2800)
     } catch {
       setCopyUserHint(null)
-      setErr('复制失败：请检查系统剪贴板权限。')
+      setErr(t('app.errCopyClipboard'))
     }
-  }, [messages, selectedUserIdx, active])
+  }, [messages, selectedUserIdx, active, t])
 
   const buildProjectCorpus = useCallback(
     async (projectId: string) => {
@@ -325,28 +372,39 @@ export function App() {
           seq += 1
           const plain = m.displayText.trim()
           if (plain) userTexts.push(plain)
-          chunks.push(`### [${projectId} / ${r.agentId}] 用户 #${seq}（文件内序号 ${m.index}）\n${text}`)
+          chunks.push(
+            t('buildCorpus.chunk', {
+              projectId,
+              agentId: r.agentId,
+              seq: String(seq),
+              index: String(m.index),
+              text,
+            }),
+          )
         }
       }
-      return { corpus: chunks.join('\n\n'), userTexts }
+      return { corpus: corpusFromChunksWithinBudget(chunks), userTexts }
     },
-    [grouped],
+    [grouped, t],
   )
 
   const genMdc = useCallback(
     async (projectId: string) => {
       setErr(null)
       if (!llm.apiKey.trim()) {
-        setErr('请先在「大模型配置」中填写 API Key。')
+        setErr(t('app.errLlmKeyRequired'))
         return
       }
       setBusy('llm')
-      setOut('（正在汇总项目用户原话…）')
+      setOut(t('run.aggregating'))
       try {
         const { corpus, userTexts } = await buildProjectCorpus(projectId)
         const repeated = extractRepeatedUserPhrases(userTexts, { minLen: 10, minCount: 2, maxItems: 30 })
-        const { system, user } = projectMdcRulesPrompt({ repeatedPhrases: repeated, userCorpusChronological: corpus })
-        setOut('（正在生成 `.mdc` 规则草案…）')
+        const { system, user } = projectMdcRulesPrompt(
+          { repeatedPhrases: repeated, userCorpusChronological: corpus },
+          appLocale,
+        )
+        setOut(t('run.mdcGen'))
         const text = await window.api.llm({
           settings: llm,
           messages: [
@@ -354,6 +412,7 @@ export function App() {
             { role: 'user', content: user },
           ],
           temperature: 0.2,
+          uiLocale: appLocale,
         })
         setOut(text)
       } catch (e) {
@@ -363,22 +422,22 @@ export function App() {
         setBusy(null)
       }
     },
-    [buildProjectCorpus, llm],
+    [buildProjectCorpus, llm, t, appLocale],
   )
 
   const genSpec = useCallback(
     async (projectId: string) => {
       setErr(null)
       if (!llm.apiKey.trim()) {
-        setErr('请先在「大模型配置」中填写 API Key。')
+        setErr(t('app.errLlmKeyRequired'))
         return
       }
       setBusy('llm')
-      setOut('（正在汇总项目用户原话…）')
+      setOut(t('run.aggregating'))
       try {
         const { corpus } = await buildProjectCorpus(projectId)
-        const { system, user } = projectFullRequirementsPrompt(corpus)
-        setOut('（正在生成详细需求文档…）')
+        const { system, user } = projectFullRequirementsPrompt(corpus, appLocale)
+        setOut(t('run.specGen'))
         const text = await window.api.llm({
           settings: llm,
           messages: [
@@ -386,6 +445,7 @@ export function App() {
             { role: 'user', content: user },
           ],
           temperature: 0.2,
+          uiLocale: appLocale,
         })
         setOut(text)
       } catch (e) {
@@ -395,7 +455,7 @@ export function App() {
         setBusy(null)
       }
     },
-    [buildProjectCorpus, llm],
+    [buildProjectCorpus, llm, t, appLocale],
   )
 
   const summarizeAllAgentsToDownloads = useCallback(
@@ -412,7 +472,7 @@ export function App() {
         let i = 0
         for (const r of items) {
           i += 1
-          setOut(`（导出中 ${i}/${items.length}：${shortAgentId(r.agentId)}）`)
+          setOut(t('run.exportLine', { i, n: items.length, id: shortAgentId(r.agentId) }))
           const msgs = await window.api.readTranscript(r.transcriptPath)
           const corpus = buildAgentLlmUserCorpus(msgs)
           const { markdown, images } = buildAgentUserMarkdownExport(msgs)
@@ -422,7 +482,7 @@ export function App() {
           let summaryMarkdown: string | null = null
           if (useAi && corpus.trim()) {
             try {
-              const { system, user } = agentFullRequirementsPrompt(r.agentId, corpus)
+              const { system, user } = agentFullRequirementsPrompt(r.agentId, corpus, appLocale)
               const text = await window.api.llm({
                 settings: llm,
                 messages: [
@@ -430,9 +490,10 @@ export function App() {
                   { role: 'user', content: user },
                 ],
                 temperature: 0.2,
+                uiLocale: appLocale,
               })
-              const t = text.trim()
-              summaryMarkdown = t.length ? t : null
+              const trimmed = text.trim()
+              summaryMarkdown = trimmed.length ? trimmed : null
             } catch {
               summaryMarkdown = null
             }
@@ -447,27 +508,43 @@ export function App() {
         }
 
         if (!payloads.length) {
-          setErr('该项目下没有可导出的用户消息。')
+          setErr(t('app.errNoExportMessages'))
           setOut('')
           return
         }
 
-        const { rootPath, downloadsRoot } = await window.api.exportRequirementsToDownloads({
+        const result = await window.api.exportRequirementsToDownloads({
           projectId,
           agents: payloads,
+          locale: appLocale,
         })
+        const { rootPath, downloadsRoot, exportParentResolved, exportLocationNote, lastExportPointerFile } = result
         setErr(null)
-        setOut(
-          [
-            '导出完成。请在资源管理器的「下载」中查找以「Cursor需求总结-」开头的文件夹（根目录内应有「导出说明.txt」）。',
-            '',
-            '系统返回的「下载」根目录（若使用 OneDrive 等，可能不在 C 盘 Users 下的默认 Downloads）：',
-            downloadsRoot,
-            '',
-            '本次导出完整路径（可复制整行到资源管理器地址栏）：',
-            rootPath,
-          ].join('\n'),
-        )
+        const lines = [
+          t('export.done'),
+          exportLocationNote,
+          '',
+          t('export.openParentHint'),
+          '',
+          t('export.parentLine'),
+          exportParentResolved,
+          '',
+          t('export.downloadsLine'),
+          downloadsRoot,
+          '',
+          t('export.fullPathLine'),
+          rootPath,
+          '',
+          t('export.pointerLine'),
+          lastExportPointerFile,
+        ]
+        try {
+          await navigator.clipboard.writeText(rootPath)
+          lines.push('', t('app.copyPathOk'))
+        } catch {
+          lines.push('', t('app.copyPathFail'))
+        }
+        setOut(lines.join('\n'))
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e))
         setOut('')
@@ -475,16 +552,16 @@ export function App() {
         setBusy(null)
       }
     },
-    [grouped, llm],
+    [grouped, llm, t, appLocale],
   )
 
   const copyOut = useCallback(async () => {
     try {
       await navigator.clipboard.writeText(out)
     } catch {
-      setErr('复制失败：浏览器剪贴板权限受限。')
+      setErr(t('app.errCopyOut'))
     }
-  }, [out])
+  }, [out, t])
 
   const hasApiKey = !!llm.apiKey.trim()
   const selectedCount = useMemo(
@@ -498,9 +575,7 @@ export function App() {
         <div className="tree">
           {refs.length === 0 ? (
             <div className="tree-empty">
-              {busy === 'scan'
-                ? '正在扫描本机 Cursor 对话记录…'
-                : '未发现记录：请确认本机已使用 Cursor 产生对话，且各项目目录下存在 agent-transcripts。'}
+              {busy === 'scan' ? t('app.scanWait') : t('app.noRecords')}
             </div>
           ) : (
             sortedProjectIds.map((projectId) => {
@@ -520,16 +595,16 @@ export function App() {
                       {open ? '▼' : '▶'}
                     </span>
                     <span className="project-name">{projectLabel}</span>
-                    <span className="project-meta">{items.length} 个</span>
+                    <span className="project-meta">{t('app.projectAgents', { count: items.length })}</span>
                   </button>
                   {open ? (
                     <div className="project-body">
                       <div className="project-actions">
                         <button type="button" onClick={() => void genMdc(projectId)} disabled={busy !== null}>
-                          项目：生成 .mdc 规则
+                          {t('app.projectMdc')}
                         </button>
                         <button type="button" onClick={() => void genSpec(projectId)} disabled={busy !== null}>
-                          项目：详细需求文档
+                          {t('app.projectSpec')}
                         </button>
                         <button
                           type="button"
@@ -537,17 +612,17 @@ export function App() {
                           disabled={busy !== null}
                           title={
                             hasApiKey
-                              ? '每个 Agent 调用 AI 生成需求总结；失败则写入用户原话与图片'
-                              : '未配置大模型 Key：将导出各 Agent 用户原话与粘贴图片到「下载」'
+                              ? t('app.exportAllTitleWithKey')
+                              : t('app.exportAllTitleNoKey')
                           }
                         >
-                          总结所有需求 → 下载
+                          {t('app.exportAllCta')}
                         </button>
                       </div>
                       <ul className="agent-list">
                         {items.map((r) => {
                           const title = agentTitleByPath[r.transcriptPath]?.trim()
-                          const primary = title || `会话 · ${shortAgentId(r.agentId)}`
+                          const primary = title || t('app.sessionDefault', { id: shortAgentId(r.agentId) })
                           return (
                             <li key={r.transcriptPath} className="agent-item">
                               <button
@@ -575,20 +650,21 @@ export function App() {
       <section className="main">
         <div className="toolbar">
           <button type="button" onClick={() => setExpandAllAi((v) => !v)} disabled={!turns.length || busy !== null}>
-            {expandAllAi ? '收起全部 AI' : '展开全部 AI'}
+            {expandAllAi ? t('app.expandAllAiCollapse') : t('app.expandAllAiExpand')}
           </button>
           <button type="button" onClick={selectAllUsersInTurns} disabled={!turns.length || busy !== null}>
-            全选用户
+            {t('app.selectAllUsers')}
           </button>
           <button type="button" onClick={clearSelection} disabled={!messages.length || busy !== null}>
-            清空勾选
+            {t('app.clearSelection')}
           </button>
           <button
             type="button"
             onClick={() => void copySelectedUserTexts()}
             disabled={!selectedCount || busy !== null}
           >
-            复制已选用户发言{selectedCount ? `（${selectedCount}）` : ''}
+            {t('app.copyUserBase')}
+            {selectedCount ? t('app.copyUserCount', { count: selectedCount }) : ''}
           </button>
           {copyUserHint ? (
             <span className="hint toolbar-copy-ok" role="status" aria-live="polite">
@@ -600,28 +676,30 @@ export function App() {
             className="primary"
             onClick={() => void summarizeSelection()}
             disabled={busy !== null || !selectedCount || !hasApiKey}
-            title={!hasApiKey ? '请先点击「大模型配置」填写 API Key' : undefined}
+            title={!hasApiKey ? t('llm.titleSetKey') : undefined}
           >
-            AI 总结已选需求
+            {t('app.summarizeSelected')}
           </button>
           <button type="button" onClick={() => setLlmModalOpen(true)}>
-            大模型配置{hasApiKey ? '（已填 Key）' : ''}
+            {t('app.llmConfig')}
+            {hasApiKey ? t('app.llmConfigKeyOk') : ''}
           </button>
 
           {active ? (
             <span className="hint toolbar-hint">
-              当前：<span className="mono-inline">{active.ref.agentId}</span>
+              {t('app.currentAgentLabel')}{' '}
+              <span className="mono-inline">{active.ref.agentId}</span>
             </span>
           ) : (
-            <span className="hint toolbar-hint">展开左侧项目并选择一个 Agent</span>
+            <span className="hint toolbar-hint">{t('app.pickAgentHint')}</span>
           )}
         </div>
 
         <div className="messages">
-          {busy === 'load' ? <div className="hint pad-msg">加载中…</div> : null}
+          {busy === 'load' ? <div className="hint pad-msg">{t('app.loading')}</div> : null}
           {!messages.length && busy !== 'load' ? (
             <div className="hint pad-msg">
-              {active ? '该记录暂无解析到的消息。' : '请从左侧展开项目并选择一个 Agent。'}
+              {active ? t('app.noMessages') : t('app.pickFromSidebar')}
             </div>
           ) : null}
           {turns.map((turn) => {
@@ -632,17 +710,17 @@ export function App() {
                 <div key={turnAiExpandedKey(turn)} className="turn-wrap orphan">
                   <div className="turn-orphan-head">
                     <span className="badge badge-ai">AI</span>
-                    <span className="hint">对话开头（无前置用户） · {n} 条</span>
+                    <span className="hint">{t('app.orphanHead', { count: n })}</span>
                     {n > 0 ? (
                       <button type="button" className="linkish" onClick={() => toggleAiExpanded(turn)}>
-                        {expanded ? '收起' : '展开'}
+                        {expanded ? t('app.collapse') : t('app.expand')}
                       </button>
                     ) : null}
                   </div>
                   {expanded
                     ? turn.assistants.map((m) => (
                         <pre key={m.index} className="pre turn-ai-inner">
-                          {m.displayText || '（空）'}
+                          {m.displayText || t('app.empty')}
                         </pre>
                       ))
                     : null}
@@ -659,11 +737,11 @@ export function App() {
               <div key={user.index} className="turn-wrap">
                 <div className="turn-user">
                   <div className="turn-user-head">
-                    <span className="badge badge-user">用户</span>
+                    <span className="badge badge-user">{t('app.user')}</span>
                     <span className="hint"># {user.index}</span>
                     <label className="pick-label">
                       <input type="checkbox" checked={checked} onChange={() => toggleSelectUser(user.index)} />
-                      选中
+                      {t('app.select')}
                     </label>
                   </div>
                   {user.userImagePaths?.length ? (
@@ -672,18 +750,20 @@ export function App() {
                   {user.displayText.trim() ? (
                     <pre className="pre">{user.displayText}</pre>
                   ) : user.userImagePaths?.length ? null : (
-                    <pre className="pre">（空）</pre>
+                    <pre className="pre">{t('app.empty')}</pre>
                   )}
                 </div>
 
                 {hasAi ? (
                   <div className="turn-ai-toolbar">
                     <button type="button" className="linkish" onClick={() => toggleAiExpanded(turn)}>
-                      {expanded ? '▼ 收起 AI 回复' : `▶ 查看 AI 回复（${assistants.length} 段）`}
+                      {expanded
+                        ? t('app.collapseAi')
+                        : t('app.viewAi', { count: assistants.length })}
                     </button>
                   </div>
                 ) : (
-                  <div className="turn-ai-toolbar muted">（本条之后暂无 AI 回复）</div>
+                  <div className="turn-ai-toolbar muted">{t('app.noAiAfter')}</div>
                 )}
 
                 {hasAi && expanded ? (
@@ -694,7 +774,7 @@ export function App() {
                           <span className="badge badge-ai">AI</span>
                           <span className="hint"># {m.index}</span>
                         </div>
-                        <pre className="pre">{m.displayText || '（空）'}</pre>
+                        <pre className="pre">{m.displayText || t('app.empty')}</pre>
                       </div>
                     ))}
                   </div>
@@ -706,24 +786,24 @@ export function App() {
 
         <div className="panel">
           <div className="panel-header">
-            <strong>输出</strong>
+            <strong>{t('app.output')}</strong>
             <div className="panel-header-actions">
               <button
                 type="button"
                 className="primary"
                 onClick={() => void summarizeSelection()}
                 disabled={busy !== null || !selectedCount || !hasApiKey}
-                title={!hasApiKey ? '请先打开「大模型配置」填写 API Key' : undefined}
+                title={!hasApiKey ? t('llm.titleSetKey') : undefined}
               >
-                总结已选
+                {t('app.summarizeSelectedShort')}
               </button>
               <button type="button" onClick={() => void copyOut()} disabled={!out}>
-                复制
+                {t('app.copy')}
               </button>
             </div>
           </div>
           {err ? <div className="error">{err}</div> : null}
-          <textarea className="outbox" value={out} readOnly placeholder="内置 AI 总结或项目级生成的结果会显示在这里…" />
+          <textarea className="outbox" value={out} readOnly placeholder={t('app.outPlaceholder')} />
         </div>
 
         <LlmConfigModal

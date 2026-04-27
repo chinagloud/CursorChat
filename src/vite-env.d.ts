@@ -19,6 +19,7 @@ declare global {
       resolveAgentDisplayNames: (payload: {
         transcriptPaths: string[]
         llm?: import('./types').LlmSettings
+        locale?: import('./types').AppLocale
       }) => Promise<Record<string, string>>
       pickProjectsRoot: () => Promise<string | null>
       llm: (req: LlmRequest) => Promise<string>
@@ -28,6 +29,7 @@ declare global {
       exportRequirementsToDownloads: (
         payload: ExportRequirementsToDownloadsPayload,
       ) => Promise<ExportRequirementsToDownloadsResult>
+      getSystemLocale: () => Promise<string>
     }
   }
 }

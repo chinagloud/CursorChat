@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Trans, useTranslation } from 'react-i18next'
 import type { LlmSettings } from '../types'
 import { OPENROUTER_API_BASE } from '../constants/openrouter'
 import { labelForProvider, sortProviderSlugs } from '../lib/providerLabels'
@@ -22,6 +23,7 @@ type Props = {
 }
 
 export function LlmConfigModal({ open, onClose, llm, onSave }: Props) {
+  const { t } = useTranslation()
   const [catalog, setCatalog] = useState<OpenRouterModelRow[]>([])
   const [catalogErr, setCatalogErr] = useState<string | null>(null)
   const [catalogLoading, setCatalogLoading] = useState(false)
@@ -137,45 +139,49 @@ export function LlmConfigModal({ open, onClose, llm, onSave }: Props) {
     <div className="modal-backdrop" role="presentation" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal-card" role="dialog" aria-labelledby="llm-modal-title" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h2 id="llm-modal-title">大模型配置</h2>
-          <button type="button" className="modal-close" onClick={onClose} aria-label="关闭">
+          <h2 id="llm-modal-title">{t('llmModal.title')}</h2>
+          <button type="button" className="modal-close" onClick={onClose} aria-label={t('llmModal.close')}>
             ×
           </button>
         </div>
 
         <div className="modal-body">
           <p className="modal-intro">
-            默认通过{' '}
-            <a href="https://openrouter.ai" target="_blank" rel="noreferrer">
-              OpenRouter
-            </a>{' '}
-            选择<strong>提供商</strong>与<strong>模型</strong>；列表数据来自 OpenRouter 公开接口。也可展开「自定义接口」直连其它 OpenAI 兼容服务。
+            <Trans
+              i18nKey="llmModal.intro"
+              components={[
+                <a key="or" href="https://openrouter.ai" target="_blank" rel="noreferrer" />,
+                <strong key="s" />,
+              ]}
+            />
           </p>
 
           <label className="modal-field">
-            <span className="modal-label">API Key</span>
+            <span className="modal-label">{t('llmModal.labelApiKey')}</span>
             <input
               type="password"
               autoComplete="off"
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
-              placeholder="OpenRouter Key 或自定义接口的 Key"
+              placeholder={t('llmModal.phApiKey')}
             />
             <span className="modal-field-hint">
-              使用 OpenRouter 时请到{' '}
-              <a href="https://openrouter.ai/keys" target="_blank" rel="noreferrer">
-                openrouter.ai/keys
-              </a>{' '}
-              创建；仅保存在本机。
+              <Trans
+                i18nKey="llmModal.keyHint"
+                components={[
+                  <a key="keys" href="https://openrouter.ai/keys" target="_blank" rel="noreferrer" />,
+                ]}
+              />
             </span>
             {showOpenRouterKeyReminder ? (
               <p className="modal-key-reminder">
-                <strong>OpenRouter 与 OpenAI Key 不通用：</strong>只要服务地址指向 OpenRouter，就必须使用在{' '}
-                <a href="https://openrouter.ai/keys" target="_blank" rel="noreferrer">
-                  openrouter.ai/keys
-                </a>{' '}
-                创建的 Key（一般以 <code>sk-or-</code> 开头）；勿将 OpenAI 的 <code>sk-proj-</code> / <code>sk-</code>{' '}
-                混用，否则会报 401（Missing Authentication）。
+                <strong>{t('llmModal.keyRemindTitle')}</strong>{' '}
+                <Trans
+                  i18nKey="llmModal.keyRemindBody"
+                  components={[
+                    <a key="keys" href="https://openrouter.ai/keys" target="_blank" rel="noreferrer" />,
+                  ]}
+                />
               </p>
             ) : null}
           </label>
@@ -186,27 +192,27 @@ export function LlmConfigModal({ open, onClose, llm, onSave }: Props) {
               checked={useCustomEndpoint}
               onChange={(e) => setUseCustomEndpoint(e.target.checked)}
             />
-            使用自定义 OpenAI 兼容接口（自行填写服务地址与模型 ID）
+            {t('llmModal.useCustom')}
           </label>
 
           {useCustomEndpoint ? (
             <>
               <label className="modal-field">
-                <span className="modal-label">服务地址</span>
+                <span className="modal-label">{t('llmModal.labelBase')}</span>
                 <input value={customBase} onChange={(e) => setCustomBase(e.target.value)} placeholder="https://api.example.com/v1" />
               </label>
               <label className="modal-field">
-                <span className="modal-label">模型 ID</span>
+                <span className="modal-label">{t('llmModal.labelModelId')}</span>
                 <input value={customModel} onChange={(e) => setCustomModel(e.target.value)} placeholder="gpt-4o-mini" />
               </label>
             </>
           ) : (
             <>
-              {catalogLoading ? <div className="modal-status">正在从 OpenRouter 拉取模型列表…</div> : null}
+              {catalogLoading ? <div className="modal-status">{t('llmModal.loadingModels')}</div> : null}
               {catalogErr ? <div className="modal-warn">{catalogErr}</div> : null}
 
               <label className="modal-field">
-                <span className="modal-label">Model Provider</span>
+                <span className="modal-label">{t('llmModal.labelProvider')}</span>
                 <select
                   value={provider}
                   onChange={(e) => {
@@ -215,7 +221,7 @@ export function LlmConfigModal({ open, onClose, llm, onSave }: Props) {
                   }}
                   disabled={!providers.length}
                 >
-                  {!providers.length ? <option value="">（无数据）</option> : null}
+                  {!providers.length ? <option value="">{t('llmModal.noData')}</option> : null}
                   {providers.map((p) => (
                     <option key={p} value={p}>
                       {labelForProvider(p)}
@@ -225,16 +231,16 @@ export function LlmConfigModal({ open, onClose, llm, onSave }: Props) {
               </label>
 
               <label className="modal-field">
-                <span className="modal-label">Model</span>
+                <span className="modal-label">{t('llmModal.labelModel')}</span>
                 <select value={modelId} onChange={(e) => setModelId(e.target.value)} disabled={!modelsForProvider.length}>
-                  {!modelsForProvider.length ? <option value="">（请先选择提供商）</option> : null}
+                  {!modelsForProvider.length ? <option value="">{t('llmModal.pickProviderFirst')}</option> : null}
                   {modelsForProvider.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.name}
                     </option>
                   ))}
                 </select>
-                <span className="modal-field-hint">同一提供商下按 OpenRouter 提供的创建时间从新到旧排序。</span>
+                <span className="modal-field-hint">{t('llmModal.modelSortHint')}</span>
               </label>
             </>
           )}
@@ -242,10 +248,10 @@ export function LlmConfigModal({ open, onClose, llm, onSave }: Props) {
 
         <div className="modal-actions">
           <button type="button" onClick={onClose}>
-            取消
+            {t('llmModal.cancel')}
           </button>
           <button type="button" className="primary" onClick={handleSave}>
-            保存
+            {t('llmModal.save')}
           </button>
         </div>
       </div>

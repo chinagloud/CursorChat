@@ -36,10 +36,17 @@ export interface LlmChatMessage {
   content: string
 }
 
+/** 与主进程/导出使用的 UI 语言一致，用于系统提示、错误等字符串 */
+export type AppLocale = 'en' | 'zh'
+
 export interface LlmRequest {
   settings: LlmSettings
   messages: LlmChatMessage[]
   temperature?: number
+  /** 传给 API 的 `max_tokens`；省略时由主进程使用保守默认，避免供应商默认预留过大输出占用上下文 */
+  maxTokens?: number
+  /** 界面语言，用于主进程内错误、验证提示等（与 i18n 选中的语言一致） */
+  uiLocale?: AppLocale
 }
 
 /** 导出到「下载」时每个 Agent 子目录的内容 */
@@ -60,12 +67,20 @@ export interface AgentRequirementsExportPayload {
 export interface ExportRequirementsToDownloadsPayload {
   projectId: string
   agents: AgentRequirementsExportPayload[]
+  /** 导出说明、部分文件名、路径提示的语言 */
+  locale?: AppLocale
 }
 
 /** `exportRequirementsToDownloads` 返回值 */
 export interface ExportRequirementsToDownloadsResult {
   /** 经 realpath 解析后的导出根目录（可能与「下载」下显示名一致） */
   rootPath: string
-  /** 系统「下载」根目录，可能与 C:\\Users\\…\\Downloads 不同（如 OneDrive 重定向） */
+  /** 系统登记的「下载」目录（app.getPath("downloads")），供对照 */
   downloadsRoot: string
+  /** 实际在其下创建根文件夹的父目录（若下载不可写则为「文档」或应用数据） */
+  exportParentResolved: string
+  /** 为何未使用下载等说明 */
+  exportLocationNote: string
+  /** 每次导出后写入的路径记录文件，便于在资源管理器中打开应用数据目录查找 */
+  lastExportPointerFile: string
 }
